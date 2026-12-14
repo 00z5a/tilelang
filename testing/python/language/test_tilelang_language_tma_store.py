@@ -9,6 +9,8 @@ store-side TMA constraints are satisfied. In that case lowering emits both
 tma_store_arrive and tma_store_wait automatically.
 """
 
+import pytest
+
 from tilelang import tvm as tvm
 import tilelang.testing
 import tilelang.language as T
@@ -114,6 +116,66 @@ def auto_tma_store_copy(M, N, block_M, block_N, dtype, threads):
     return main
 
 
+def explicit_tma_store_tiles(M, N, block_M, block_N, dtype, threads):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads) as (bx, by):
+            A_shared = T.alloc_shared((block_M, block_N), dtype)
+            T.copy(A[by * block_M, bx * block_N], A_shared)
+            T.tma_copy(A_shared, C[by * block_M, bx * block_N])
+            T.tma_store_wait()
+
+    return main
+
+
+def plain_tile_store(M, N, dtype):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(N // 32, M // 32, threads=128) as (bx, by):
+            A_shared = T.alloc_shared((32, 32), dtype)
+            T.copy(A[by * 32 : (by + 1) * 32, bx * 32 : (bx + 1) * 32], A_shared)
+            T.copy(A_shared, C[by * 32 : (by + 1) * 32, bx * 32 : (bx + 1) * 32])
+
+    return main
+
+
+def shared_sub_block_store(dtype, store_op):
+    @T.prim_func
+    def main(
+        A: T.Tensor((64, 64), dtype),
+        C: T.Tensor((64, 128), dtype),
+        D: T.Tensor((64, 32), dtype),
+    ):
+        with T.Kernel(2, threads=128) as by:
+            A_shared = T.alloc_shared((32, 64), dtype)
+            T.copy(A[by * 32 : (by + 1) * 32, 0:64], A_shared)
+            store_op(A_shared, C[by * 32 : (by + 1) * 32, 0:64])
+            T.copy(A_shared[0:32, 0:32], D[by * 32 : (by + 1) * 32, 0:32])
+            T.tma_store_wait()
+
+    return main
+
+
+def rank6_tile_store(dtype):
+    @T.prim_func
+    def main(
+        A: T.Tensor((64, 64), dtype),
+        C: T.Tensor((2, 2, 2, 2, 64, 64), dtype),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            A_shared = T.alloc_shared((32, 32), dtype)
+            T.copy(A[by * 32 : (by + 1) * 32, bx * 32 : (bx + 1) * 32], A_shared)
+            T.copy(A_shared, C[1, 1, 1, 1, by * 32 : (by + 1) * 32, bx * 32 : (bx + 1) * 32])
+
+    return main
+
+
 def full_shape_tma_store_1d(dtype, threads):
     @T.prim_func
     def main(
@@ -160,6 +222,75 @@ def run_auto_tma_store_copy():
     profiler.assert_allclose(ref_program, atol=1e-2, rtol=1e-2)
 
 
+def run_tma_store_64bit_copy(dtype, block_N):
+    import torch
+
+    block_M = 32
+    M, N = 4 * block_M, 4 * block_N
+    program = explicit_tma_store_tiles(M, N, block_M, block_N, dtype, threads=128)
+    kernel = tilelang.compile(program, out_idx=[1])
+    assert "tma_store_arrive" in kernel.get_kernel_source(), "Expected TMA store in kernel source"
+
+    A = torch.arange(M * N, device="cuda").reshape(M, N).to(getattr(torch, dtype))
+    assert torch.equal(kernel(A), A)
+
+
+def arange_tensor(M, N, dtype):
+    import torch
+
+    return (torch.arange(M * N, device="cuda") + 1).reshape(M, N).to(getattr(torch, dtype))
+
+
+def run_plain_tile_store(dtype, N, offset):
+    import torch
+
+    M = 64
+    if N % 32:
+        program = plain_tile_store(T.dynamic("M"), T.dynamic("N"), dtype)
+    else:
+        program = plain_tile_store(M, N, dtype)
+    kernel = tilelang.compile(program)
+
+    A = arange_tensor(M, N, dtype)
+    buffer = torch.zeros(M * N + offset, dtype=A.dtype, device="cuda")
+    C = buffer[offset:].view(M, N)
+    assert C.data_ptr() % 16 == 8 * offset
+    kernel(A, C)
+
+    stored = N // 32 * 32
+    assert torch.equal(C[:, :stored], A[:, :stored])
+    assert not C[:, stored:].any()
+
+
+def run_shared_sub_block_store(dtype, store_op):
+    import torch
+
+    kernel = tilelang.compile(shared_sub_block_store(dtype, store_op))
+
+    A = arange_tensor(64, 64, dtype)
+    C = torch.zeros(64, 128, dtype=A.dtype, device="cuda")
+    D = torch.zeros(64, 32, dtype=A.dtype, device="cuda")
+    kernel(A, C, D)
+
+    assert torch.equal(C[:, :64], A)
+    assert not C[:, 64:].any()
+    assert torch.equal(D, A[:, :32])
+
+
+def run_rank6_tile_store(dtype):
+    import torch
+
+    kernel = tilelang.compile(rank6_tile_store(dtype))
+
+    A = arange_tensor(64, 64, dtype)
+    C = torch.zeros(2, 2, 2, 2, 64, 64, dtype=A.dtype, device="cuda")
+    kernel(A, C)
+
+    expected = torch.zeros_like(C)
+    expected[1, 1, 1, 1] = A
+    assert torch.equal(C, expected)
+
+
 def run_full_shape_tma_store_1d_codegen():
     program = full_shape_tma_store_1d(T.float32, 128)
     kernel = tilelang.compile(
@@ -183,6 +314,40 @@ def run_tma_store_wait_read_option_codegen():
 
     assert "tl::tma_store_wait<0, true>();" in default_kernel.get_kernel_source()
     assert "tl::tma_store_wait<0, false>();" in no_read_kernel.get_kernel_source()
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
+@pytest.mark.parametrize("dtype", ["float64", "int64"])
+@pytest.mark.parametrize("block_N", [64, 6])
+def test_tma_store_64bit_copy(dtype, block_N):
+    run_tma_store_64bit_copy(dtype, block_N)
+
+
+# TensorMap stores need a 16-byte aligned base and row stride. A plain copy does
+# not promise either (odd row width, base 8 bytes off), so it must keep working.
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
+@pytest.mark.parametrize("dtype", ["float64", "int64"])
+@pytest.mark.parametrize("N, offset", [(97, 0), (64, 1)])
+def test_plain_copy_64bit_store_unaligned_destination(dtype, N, offset):
+    run_plain_tile_store(dtype, N, offset)
+
+
+# The column sub-block of a linear tile has gaps between its rows, so its copy
+# must not use 1D TMA, also when an explicit T.tma_copy made the tile linear.
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
+@pytest.mark.parametrize("dtype", ["float64", "int64"])
+@pytest.mark.parametrize("store_op", [T.copy, T.tma_copy], ids=["copy", "tma_copy"])
+def test_64bit_shared_sub_block_store(dtype, store_op):
+    run_shared_sub_block_store(dtype, store_op)
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
+def test_plain_copy_64bit_store_rank6_destination():
+    run_rank6_tile_store("float64")
 
 
 @tilelang.testing.requires_cuda

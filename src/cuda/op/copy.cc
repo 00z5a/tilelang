@@ -266,6 +266,40 @@ bool IsContiguousRegion(const Buffer &buf, const Array<Range> &ranges,
   return true;
 }
 
+// Whether `op` is an explicit T.tma_copy store that meets the requirements of a
+// TensorMap descriptor that are known at compile time: a contiguous shared
+// slice, a global rank of at most 5, a unit innermost global stride and outer
+// global strides that are constant multiples of 16 bytes. The alignment of the
+// global base pointer is only known at run time.
+bool IsDescriptorTMAStore(const CopyNode &op, arith::Analyzer *analyzer) {
+  const Buffer &global_tensor = op.dst;
+  int rank = static_cast<int>(global_tensor->shape.size());
+  if (!GetIsTmaCopy(op) || rank > 5 ||
+      !IsContiguousRegion(op.src, op.src_range, analyzer)) {
+    return false;
+  }
+  PrimExpr row_major_stride = 1;
+  for (int i = rank - 1; i >= 0; --i) {
+    PrimExpr stride = global_tensor->strides.empty()
+                          ? row_major_stride
+                          : global_tensor->strides[i];
+    if (i == rank - 1) {
+      if (!is_one(analyzer->Simplify(stride))) {
+        return false;
+      }
+    } else {
+      PrimExpr byte_stride = analyzer->Simplify(
+          TMAGlobalBytesFromElements(stride, global_tensor->dtype));
+      const int64_t *value = as_const_int(byte_stride);
+      if (value == nullptr || *value % 16 != 0) {
+        return false;
+      }
+    }
+    row_major_stride = row_major_stride * global_tensor->shape[i];
+  }
+  return true;
+}
+
 std::optional<std::pair<Array<Stmt>, PrimExpr>>
 MakeTMARows(const Buffer &src, const Array<Range> &src_ranges,
             const Buffer &dst, const Array<Range> &dst_ranges,
@@ -753,13 +787,25 @@ LayoutMap Copy::InferBulkLayout(const CopyNode &op,
       const int64_t mat_stride = *as_const_int(shared_tensor->shape[dim - 2]);
       const int64_t mat_continuous =
           *as_const_int(shared_tensor->shape[dim - 1]);
+      const Layout linear_layout_2d = MakeLinearLayout(
+          Array<PrimExpr>{Integer(mat_stride), Integer(mat_continuous)});
+      // For 64-bit elements, the GEMM layout of a row that holds a multiple of
+      // 16 elements uses a swizzle that a TensorMap cannot encode, and the
+      // builder rejects rows that are not a multiple of 4 elements. Only an
+      // explicit T.tma_copy takes a linear tile instead: it cannot fall back,
+      // while a plain copy may rely on the normal copy, which also accepts a
+      // global base pointer that is not 16-byte aligned.
+      const bool use_linear_tile =
+          shared_tensor->dtype.bits() == 64 &&
+          (mat_continuous % 16 == 0 || mat_continuous % 4 != 0) &&
+          IsDescriptorTMAStore(op, layout_args.analyzer);
       Layout swizzle_layout_2d =
-          MakeGemmABLayoutHopper(mat_stride, mat_continuous, mat_continuous,
-                                 shared_tensor->dtype.bits(),
-                                 /*k_inner=*/true);
-      if (StructuralEqual()(swizzle_layout_2d, MakeLinearLayout(Array<PrimExpr>{
-                                                   Integer(mat_stride),
-                                                   Integer(mat_continuous)}))) {
+          use_linear_tile ? linear_layout_2d
+                          : MakeGemmABLayoutHopper(mat_stride, mat_continuous,
+                                                   mat_continuous,
+                                                   shared_tensor->dtype.bits(),
+                                                   /*k_inner=*/true);
+      if (StructuralEqual()(swizzle_layout_2d, linear_layout_2d)) {
         result_map.Set(shared_tensor,
                        MakeTmaLinearLayout(shared_tensor->shape, shared_range));
       } else {
@@ -2494,6 +2540,18 @@ Stmt Copy::LowerBulk1D(const CopyNode &op, const LowerArgs &lower_args,
   auto global_range = is_load ? src_range : dst_range;
   auto shared_tensor = is_load ? dst : src;
   auto global_tensor = is_load ? src : dst;
+
+  // 1D TMA moves one contiguous range. A 64-bit tile can be linear because an
+  // explicit T.tma_copy chose its layout, so a slice with gaps must not take
+  // this path.
+  if (shared_tensor->dtype.bits() == 64 &&
+      !IsContiguousRegion(shared_tensor, shared_range, analyzer)) {
+    if (GetIsTmaCopy(op)) {
+      LOG(FATAL) << "T.tma_copy() requires a contiguous shared-memory slice, "
+                 << "src=" << src->name << ", dst=" << dst->name;
+    }
+    return LowerNormal(op, lower_args, analyzer);
+  }
 
   PrimExpr shared_elements = 1;
   for (size_t i = 0; i < shared_range.size(); i++) {
